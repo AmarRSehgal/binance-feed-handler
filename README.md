@@ -140,6 +140,18 @@ All four surfaces (`/health`, `/stats`, `/metrics`, the stats line) derive from 
 - **Load shedding drops different ends in the two implementations.** Python sheds the oldest queued event, Rust the newest, because tokio's `mpsc` has no sender-side pop. Drop-oldest is the right behaviour for market data, so Rust is the side that is wrong; fixing it means `tokio::sync::broadcast`, whose `Lagged(n)` is exactly the drop-oldest-and-count semantics wanted.
 - **Single-process.** Horizontal scaling would shard symbols across processes or hosts.
 
+## Data sources
+
+Everything used is free and keyless: Binance's public USD-M websocket and REST
+depth endpoints. Paid, not wired in (price read from tardis.dev on 2026-12-24):
+
+| Source | What it would add | Cost |
+|---|---|---|
+| Tardis.dev, Perpetuals plan | Historical tick-level Binance Futures depth to feed `replay.py`: regression-test the book against real gap and resync incidents, and benchmark on a real message mix, without a live connection (which this network cannot make) | $700/mo Solo, $350/mo Academic; the first day of each month is free without a key |
+
+A converter from Tardis's CSV to the `--record` line format is the only code
+that would need; it is not written.
+
 ## How I used AI
 
 Claude was used throughout -- architecture discussion, protocol research, code generation for both implementations, and this README.
