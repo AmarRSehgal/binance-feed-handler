@@ -105,22 +105,17 @@ def test_put_drops_oldest_on_full():
 
 # === DISPATCHER ===
 
-@pytest.mark.asyncio
-async def test_dispatcher_routes_messages():
-    bbo_q = asyncio.Queue()
-    book_q = asyncio.Queue()
-    sub_q = publisher.subscribe(stream="bbo", symbols={"BTCUSDT"})
+def test_dispatcher_routes_messages():
+    async def run():
+        bbo_q, book_q = asyncio.Queue(), asyncio.Queue()
+        sub_q = publisher.subscribe(stream="bbo", symbols={"BTCUSDT"})
+        task = asyncio.create_task(publisher.run_dispatcher(bbo_q, book_q))
+        await bbo_q.put({"symbol": "BTCUSDT", "bid": 100})
+        await bbo_q.put({"symbol": "ETHUSDT", "bid": 200})
+        await asyncio.sleep(0.05)
+        task.cancel()
+        return sub_q
 
-    task = asyncio.create_task(publisher.run_dispatcher(bbo_q, book_q))
-    await bbo_q.put({"symbol": "BTCUSDT", "bid": 100})
-    await bbo_q.put({"symbol": "ETHUSDT", "bid": 200})
-    await asyncio.sleep(0.05)
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        pass
-
+    sub_q = asyncio.run(run())
     assert sub_q.qsize() == 1
-    msg = sub_q.get_nowait()
-    assert msg["symbol"] == "BTCUSDT"
+    assert sub_q.get_nowait()["symbol"] == "BTCUSDT"

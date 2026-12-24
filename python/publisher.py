@@ -78,28 +78,25 @@ def unsubscribe(q: asyncio.Queue):
 
 # === DISPATCHER ===
 
-def _put(q: asyncio.Queue, msg: dict):
-    """Enqueue, shedding the OLDEST message on overflow. Counted, never silent.
+def put_drop_oldest(q: asyncio.Queue, item) -> bool:
+    """Enqueue, shedding the OLDEST item on overflow. Returns False if anything
+    was shed so the caller can count it.
 
     Cross-language divergence, deliberate and documented: Rust's tokio mpsc has
-    no sender-side pop, so the Rust publisher sheds the NEWEST message instead.
+    no sender-side pop, so the Rust port sheds the NEWEST event instead.
     Both count into the same metric name.
     """
-    global _dropped
-    try:
-        q.put_nowait(msg)
-        return
-    except asyncio.QueueFull:
-        pass
-    _dropped += 1
-    try:
+    shed = q.full()
+    if shed:
         q.get_nowait()
-    except asyncio.QueueEmpty:
-        pass
-    try:
-        q.put_nowait(msg)
-    except asyncio.QueueFull:
-        pass
+    q.put_nowait(item)
+    return not shed
+
+
+def _put(q: asyncio.Queue, msg: dict):
+    global _dropped
+    if not put_drop_oldest(q, msg):
+        _dropped += 1
 
 
 def _publish(msg: dict, stream: str):

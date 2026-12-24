@@ -53,12 +53,17 @@ pip install -r python/requirements.txt
 python python/feed_handler.py --max-symbols 10
 ```
 
-Same CLI flags, same WebSocket protocol, same ports.
+Same CLI flags, same WebSocket protocol, same ports, plus two things the Rust port does not have yet:
+
+- `--record capture.jsonl` appends every venue frame and REST snapshot, in the order the book saw them. `python python/replay.py capture.jsonl` drives the same `apply_event` the live loop uses and reports gaps, crossed books, unverified bridges and events/s, so a gap/resync incident can be reproduced offline. Reconnect and stale-sweep resets are not recorded, so a capture that spans one replays with an extra gap.
+- `/metrics` exposes `bfh_latency_ms` as a histogram (event time to receive time, all shards), and `/stats` and the stats line report p50/p99 from it as bucket upper bounds.
+
+Replay throughput, measured on a synthetic capture (50 symbols, 500-level books, 200k diffs of 20 levels, one M-series core): **26.5k events/s** including JSON parsing. That is the Python book, not the Rust one, and not a live-feed number.
 
 ### Tests
 
 ```bash
-# Python (64 tests)
+# Python (68 tests)
 pip install -r python/requirements-dev.txt
 python -m pytest tests/python/ -v
 
@@ -126,7 +131,7 @@ All four surfaces (`/health`, `/stats`, `/metrics`, the stats line) derive from 
 
 ## Known limitations / what I'd do with more time
 
-- **Latency is a last-value gauge, not a histogram.** `/metrics` exposes alertable counters, but per-shard latency is the most recent sample rather than a percentile distribution. Production wants a histogram.
+- **Rust latency is still a last-value gauge.** The Python port has the `bfh_latency_ms` histogram and `--record`/`replay.py`; the Rust port has neither, so `METRIC_FAMILIES` currently differs by that one family. Both were written on a machine with no Rust toolchain and where Binance answers HTTP 451, so the Rust side was left alone rather than edited unverified, and `--record` has only been exercised through `replay.py` tests, not against the live venue.
 - **No warm standby connections.** On disconnect, there's a cold reconnect + re-subscribe + re-snapshot cycle. Shadow connections pre-buffering would give instant failover.
 - **The snapshot bridge is provable but is not being proved.** On an unstraddled snapshot the book goes live immediately and accepts one unverified event. Measured, the straddling event arrives 26-70ms later, so staying in `buffering` until it does would prove `U <= lastUpdateId <= u` on every active symbol and let `need_first_event` be deleted. Needs a third `on_snapshot` outcome (hold, don't refetch) plus a bounded fallback -- a symbol with no flow at all (e.g. `ALPACAUSDT`, whose `lastUpdateId` is 71bn ids behind the counter) will never produce a straddling event and must still go live.
 - **No message compression.** `permessage-deflate` would cut bandwidth at the cost of CPU.

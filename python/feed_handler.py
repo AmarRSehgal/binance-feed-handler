@@ -9,6 +9,7 @@ Usage:
 """
 import argparse
 import asyncio
+import bisect
 import json
 import logging
 import random
@@ -41,6 +42,13 @@ STALE_THRESHOLD = 30.0
 # venue by enough that reported latencies are meaningless. Warned, not hidden.
 CLOCK_SKEW_WARN_MS = 50.0
 QUEUE_MAX = 100_000
+
+# Upper bounds of the event-time lag histogram; the last bucket is +Inf.
+LATENCY_BUCKETS_MS = (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 5000)
+_latency_counts = [0] * (len(LATENCY_BUCKETS_MS) + 1)
+_latency_sum = 0.0
+# --record sink: every venue frame and REST snapshot, replayable by replay.py.
+_record = None
 
 # Global snapshot pacer + liquidity ranks (initialized in main)
 _pacer: "SnapshotPacer | None" = None
@@ -116,28 +124,41 @@ class SnapshotPacer:
 
 # === HELPERS ===
 
-def _put(q: asyncio.Queue, item) -> bool:
-    """Enqueue, shedding the OLDEST item on overflow. Returns False if anything
-    was shed so the caller can count it.
+def observe_latency(ms: float):
+    global _latency_sum
+    _latency_counts[bisect.bisect_left(LATENCY_BUCKETS_MS, ms)] += 1
+    _latency_sum += ms
 
-    Cross-language divergence, deliberate and documented: Rust's tokio mpsc has
-    no sender-side pop, so the Rust handler sheds the NEWEST event instead.
-    Both count into the same metric name.
-    """
-    try:
-        q.put_nowait(item)
-        return True
-    except asyncio.QueueFull:
-        pass
-    try:
-        q.get_nowait()
-    except asyncio.QueueEmpty:
-        pass
-    try:
-        q.put_nowait(item)
-    except asyncio.QueueFull:
-        pass
-    return False
+
+def latency_quantile(counts: list[int], q: float) -> float | None:
+    """Upper bound of the bucket holding quantile q (inf for the overflow
+    bucket), or None before the first sample."""
+    target, seen = q * sum(counts), 0
+    for bound, n in zip((*LATENCY_BUCKETS_MS, float("inf")), counts):
+        seen += n
+        if n and seen >= target:
+            return bound
+    return None
+
+
+def apply_event(books: dict[str, Book], msg: dict) -> tuple[Book | None, str | None]:
+    """Route one venue message (or a recorded REST snapshot) into its book.
+    Returns the book and what the caller owes it: "publish", "need_snapshot",
+    "bbo", or None. Shared by the live shard loop and replay.py."""
+    book = books.get(msg.get("s"))
+    if book is None:
+        return None, None
+    evt = msg.get("e")
+    if evt == "depthUpdate":
+        return book, book.on_depth(msg["U"], msg["u"], msg["pu"],
+                                   parse_levels(msg["b"]), parse_levels(msg["a"]))
+    if evt == "bookTicker":
+        book.set_ticker_bbo(Decimal(msg["b"]), Decimal(msg["a"]))
+        return book, "bbo"
+    if evt == "snapshot":
+        book.on_snapshot(msg["lastUpdateId"], parse_levels(msg["bids"]),
+                         parse_levels(msg["asks"]))
+    return book, None
 
 
 # === REST ===
@@ -228,6 +249,8 @@ async def sync_book(session: aiohttp.ClientSession, book: Book):
     while book.state == "buffering":
         try:
             data = await fetch_snapshot(session, book.symbol)
+            if _record:
+                _record.write(json.dumps({"e": "snapshot", "s": book.symbol, **data}) + "\n")
             if book.on_snapshot(data["lastUpdateId"],
                                 parse_levels(data["bids"]),
                                 parse_levels(data["asks"])):
@@ -286,40 +309,32 @@ async def run_shard(shard_id: int, symbols: list[str], books: dict[str, Book],
                     info["last_msg_time"] = time.time()
 
                     msg = json.loads(raw)
-                    if "result" in msg or ("id" in msg and "e" not in msg):
+                    book, action = apply_event(books, msg)
+                    if book is None:
                         continue
-
-                    symbol = msg.get("s")
-                    if not symbol or symbol not in books:
-                        continue
+                    if _record:
+                        _record.write(raw + "\n")
+                    symbol = book.symbol
 
                     if "E" in msg:
                         info["latency_ms"] = time.time() * 1000 - msg["E"]
+                        observe_latency(info["latency_ms"])
 
-                    book = books[symbol]
-                    evt = msg["e"]
-
-                    if evt == "depthUpdate":
+                    if msg["e"] == "depthUpdate":
                         book.last_update_time = time.time()
-                        action = book.on_depth(
-                            msg["U"], msg["u"], msg["pu"],
-                            parse_levels(msg["b"]), parse_levels(msg["a"]),
-                        )
-                        if action == "need_snapshot":
-                            _request_sync(symbol)
-                        elif action == "publish":
-                            _book_count += 1
-                            top_bids, top_asks = book.top_levels()
-                            if not _put(book_q, {
-                                "symbol": symbol, "bids": top_bids, "asks": top_asks,
-                                "last_update_id": book.last_update_id, "ts": time.time(),
-                            }):
-                                _book_dropped += 1
-
-                    elif evt == "bookTicker":
-                        book.set_ticker_bbo(Decimal(msg["b"]), Decimal(msg["a"]))
+                    if action == "need_snapshot":
+                        _request_sync(symbol)
+                    elif action == "publish":
+                        _book_count += 1
+                        top_bids, top_asks = book.top_levels()
+                        if not publisher.put_drop_oldest(book_q, {
+                            "symbol": symbol, "bids": top_bids, "asks": top_asks,
+                            "last_update_id": book.last_update_id, "ts": time.time(),
+                        }):
+                            _book_dropped += 1
+                    elif action == "bbo":
                         _bbo_count += 1
-                        if not _put(bbo_q, {
+                        if not publisher.put_drop_oldest(bbo_q, {
                             "symbol": symbol,
                             "bid_price": Decimal(msg["b"]), "bid_qty": Decimal(msg["B"]),
                             "ask_price": Decimal(msg["a"]), "ask_qty": Decimal(msg["A"]),
@@ -369,6 +384,8 @@ METRIC_FAMILIES = [
     "bfh_subscribers",
     "bfh_shard_messages_total",
     "bfh_shard_latency_ms",
+    # Python only until the Rust port gains it (see README).
+    "bfh_latency_ms",
 ]
 
 
@@ -397,6 +414,8 @@ class Telemetry:
     book_dropped: int
     subscriber_dropped: int
     subscribers: int
+    latency_counts: list[int]
+    latency_sum_ms: float
 
     @property
     def healthy(self) -> bool:
@@ -446,6 +465,8 @@ def gather_telemetry(books: dict[str, Book], shard_infos: list[dict],
         book_dropped=_book_dropped,
         subscriber_dropped=publisher.dropped_count(),
         subscribers=publisher.subscriber_count(),
+        latency_counts=list(_latency_counts),
+        latency_sum_ms=_latency_sum,
     )
 
 
@@ -499,6 +520,13 @@ def render_prometheus(t: Telemetry) -> str:
     family("bfh_shard_latency_ms", "Event-time to receive-time lag per shard", "gauge",
            "".join(f'bfh_shard_latency_ms{{shard="{s["id"]}"}} {s["latency_ms"]:.1f}\n'
                    for s in t.shards if s["latency_ms"] is not None))
+    cum, buckets = 0, []
+    for bound, n in zip((*LATENCY_BUCKETS_MS, "+Inf"), t.latency_counts):
+        cum += n
+        buckets.append(f'bfh_latency_ms_bucket{{le="{bound}"}} {cum}\n')
+    family("bfh_latency_ms", "Event-time to receive-time lag, all shards", "histogram",
+           "".join(buckets) + f"bfh_latency_ms_sum {t.latency_sum_ms:.1f}\n"
+           f"bfh_latency_ms_count {cum}\n")
     return "".join(out)
 
 
@@ -532,6 +560,8 @@ async def start_health_server(books: dict[str, Book], shard_infos: list[dict],
             "total_snapshots_per_book": t.snapshots_per_book,
             "total_unverified_bridges": t.unverified_bridges,
             "max_latency_ms": t.max_latency_ms,
+            "latency_p50_ms": latency_quantile(t.latency_counts, 0.5),
+            "latency_p99_ms": latency_quantile(t.latency_counts, 0.99),
             "dropped": {
                 "bbo_queue": t.bbo_dropped,
                 "book_queue": t.book_dropped,
@@ -566,12 +596,13 @@ async def log_stats(books: dict[str, Book], shard_infos: list[dict],
         t = gather_telemetry(books, shard_infos, start_time)
         logger.info(
             "shards=%d/%d | books: %d live, %d buffering | msgs=%d | "
-            "pub: %d bbo, %d book | snaps=%d | latency=%s | "
+            "pub: %d bbo, %d book | snaps=%d | latency=%s p99<=%s | "
             "gaps=%d crossed=%d dropped=%d",
             t.connected, len(t.shards), t.book_state("live"), t.book_state("buffering"),
             sum(s["msg_count"] for s in t.shards),
             t.bbo_published, t.book_published, t.snapshots,
             "n/a" if t.max_latency_ms is None else f"{t.max_latency_ms:.0f}ms",
+            latency_quantile(t.latency_counts, 0.99),
             t.gaps, t.crossed, t.total_dropped,
         )
         if t.max_latency_ms is not None and t.max_latency_ms < -CLOCK_SKEW_WARN_MS:
@@ -631,9 +662,11 @@ async def demo_consumer():
 
 async def main(max_symbols: int | None = None, port: int = 8080, ws_port: int = 8081,
                symbols_arg: list[str] | None = None,
-               snapshot_rate: float = SNAPSHOT_RATE_DEFAULT):
-    global _pacer, _snapshot_rank
+               snapshot_rate: float = SNAPSHOT_RATE_DEFAULT, record: str | None = None):
+    global _pacer, _snapshot_rank, _record
     _pacer = SnapshotPacer(snapshot_rate)
+    if record:
+        _record = open(record, "a")
 
     logging.basicConfig(
         level=logging.INFO,
@@ -700,6 +733,8 @@ async def main(max_symbols: int | None = None, port: int = 8080, ws_port: int = 
         for t in shard_tasks + bg_tasks:
             t.cancel()
         await asyncio.gather(*shard_tasks, *bg_tasks, return_exceptions=True)
+        if _record:
+            _record.close()
         logger.info("Stopped")
 
 
@@ -716,6 +751,9 @@ if __name__ == "__main__":
     parser.add_argument("--snapshot-rate", type=float, default=SNAPSHOT_RATE_DEFAULT,
                         help="REST depth snapshots per second (4.0 is 100%% of the "
                              "USD-M IP weight budget at limit=500)")
+    parser.add_argument("--record", metavar="PATH",
+                        help="Append every venue frame and REST snapshot to PATH "
+                             "(JSON lines) for replay.py")
     args = parser.parse_args()
     asyncio.run(main(args.max_symbols, args.port, args.ws_port, args.symbols,
-                     args.snapshot_rate))
+                     args.snapshot_rate, args.record))

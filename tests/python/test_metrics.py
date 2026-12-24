@@ -9,6 +9,7 @@ import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "python"))
 
 import feed_handler
+import publisher
 from feed_handler import METRIC_FAMILIES, Telemetry, render_prometheus
 
 
@@ -34,6 +35,8 @@ def telemetry_fixture(**overrides) -> Telemetry:
         book_dropped=0,
         subscriber_dropped=0,
         subscribers=1,
+        latency_counts=[0] * 12,
+        latency_sum_ms=0.0,
     )
     base.update(overrides)
     return Telemetry(**base)
@@ -93,9 +96,30 @@ def test_queue_overflow_is_counted_not_silent():
     import asyncio
 
     q = asyncio.Queue(maxsize=2)
-    assert feed_handler._put(q, "a") is True
-    assert feed_handler._put(q, "b") is True
+    assert publisher.put_drop_oldest(q, "a") is True
+    assert publisher.put_drop_oldest(q, "b") is True
     # Third put overflows: oldest is shed and the caller is told about it.
-    assert feed_handler._put(q, "c") is False
+    assert publisher.put_drop_oldest(q, "c") is False
     assert q.qsize() == 2
     assert q.get_nowait() == "b"
+
+
+def test_latency_histogram_is_cumulative_and_quantiles_read_bucket_bounds():
+    counts = [0] * 12
+    counts[3], counts[5], counts[11] = 90, 9, 1          # <=10ms, <=50ms, overflow
+    body = render_prometheus(telemetry_fixture(latency_counts=counts, latency_sum_ms=1234.0))
+    assert 'bfh_latency_ms_bucket{le="10"} 90\n' in body
+    assert 'bfh_latency_ms_bucket{le="50"} 99\n' in body
+    assert 'bfh_latency_ms_bucket{le="+Inf"} 100\n' in body
+    assert "bfh_latency_ms_count 100\n" in body
+    assert feed_handler.latency_quantile(counts, 0.5) == 10
+    assert feed_handler.latency_quantile(counts, 0.99) == 50
+    assert feed_handler.latency_quantile(counts, 1.0) == float("inf")
+    assert feed_handler.latency_quantile([0] * 12, 0.5) is None
+
+
+def test_observe_latency_lands_a_boundary_value_in_its_own_bucket(monkeypatch):
+    monkeypatch.setattr(feed_handler, "_latency_counts", [0] * 12)
+    for ms in (-3.0, 10.0, 10.1, 9999.0):
+        feed_handler.observe_latency(ms)
+    assert feed_handler._latency_counts == [1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1]
