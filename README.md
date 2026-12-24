@@ -140,6 +140,35 @@ All four surfaces (`/health`, `/stats`, `/metrics`, the stats line) derive from 
 - **Load shedding drops different ends in the two implementations.** Python sheds the oldest queued event, Rust the newest, because tokio's `mpsc` has no sender-side pop. Drop-oldest is the right behaviour for market data, so Rust is the side that is wrong; fixing it means `tokio::sync::broadcast`, whose `Lagged(n)` is exactly the drop-oldest-and-count semantics wanted.
 - **Single-process.** Horizontal scaling would shard symbols across processes or hosts.
 
+## Future work
+
+1. **Verify and port on a machine with a Rust toolchain.** The Python port
+   gained a latency histogram, `--record` and `replay.py` on a machine with no
+   cargo, so the Rust side was not built, tested or changed. How: `cd rust &&
+   cargo test`, run `tests/cross_language_comparison.py`, then add
+   `bfh_latency_ms` to `feed_handler.rs` (`METRIC_FAMILIES`, the render
+   function and its test). Done when: both `METRIC_FAMILIES` lists match again
+   and the cross-language fuzzer passes.
+2. **Run `--record` against the live venue.** Binance answers HTTP 451 from
+   this network, so the recorder is covered only by the mock-venue test. How:
+   from a permitted network, `python python/feed_handler.py --max-symbols 10
+   --record cap.jsonl` for ten minutes, then `python python/replay.py
+   cap.jsonl`. Done when: replay reports the same gap and crossed counts as the
+   live `/stats`, and a real events/s figure replaces the synthetic 26.5k.
+3. **Record resets.** Reconnect and stale-sweep resets are not written to the
+   capture, so a capture spanning one replays with an extra gap. How: write a
+   `{"e": "reset", "s": symbol}` line where `run_shard` and `take_stale_books`
+   reset a book, and handle it in `apply_event`.
+4. **Integrity check cost.** `Book._check_integrity` takes `max(bids)` and
+   `min(asks)` over the whole dict on every diff. How: track best bid/ask
+   incrementally in `_apply_diff`. Done when: replay events/s on the same
+   capture rises and the fuzzer still agrees with Rust.
+5. **Prove the snapshot bridge** (hold in `buffering` until the straddling
+   event arrives), **drop-oldest in Rust**, warm standby connections: described
+   under Known limitations above, still open.
+6. **Tardis converter** (owner decision, see Data sources): CSV to the
+   `--record` line format, so replay can run on real history.
+
 ## Data sources
 
 Everything used is free and keyless: Binance's public USD-M websocket and REST
