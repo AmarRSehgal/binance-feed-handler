@@ -59,6 +59,40 @@ def test_shard_publishes_and_records_what_the_book_saw(monkeypatch):
     # capture replays to what the live loop did -- whether the second diff was
     # published live or absorbed by the snapshot's buffered replay.
     assert len(lines) == 4
-    got = replay(lines)
+    got, _ = replay(lines)
     assert got["publishes"] == book_q.qsize()
     assert (got["live"], got["gaps"], got["unverified_bridges"]) == (1, 0, 0)
+
+
+def test_reconnect_backs_off_to_a_bound_and_unsyncs_every_book(monkeypatch):
+    delays = []
+
+    class Stop(Exception):
+        pass
+
+    def refuse(*_a, **_kw):
+        raise ConnectionRefusedError
+
+    async def sleep(delay):
+        delays.append(delay)
+        if len(delays) == 8:
+            raise Stop
+
+    capture = io.StringIO()
+    monkeypatch.setattr(feed_handler, "_record", capture)
+    monkeypatch.setattr(feed_handler.websockets, "connect", refuse)
+    monkeypatch.setattr(feed_handler.asyncio, "sleep", sleep)
+    book = Book("BTCUSDT")
+    book.state = "live"
+    info = {"connected": True}
+    try:
+        asyncio.run(feed_handler.run_shard(0, ["BTCUSDT"], {"BTCUSDT": book}, None,
+                                           None, None, info))
+    except Stop:
+        pass
+    assert [int(d) for d in delays] == [1, 2, 4, 8, 16, 30, 30, 30]
+    assert max(delays) <= feed_handler.RECONNECT_MAX + 1
+    assert book.state == "uninitialized" and not info["connected"]
+    # Each drop is in the capture, so replay resets the book where the live loop did.
+    assert json.loads(capture.getvalue().splitlines()[0]) == {
+        "e": "reset", "s": "BTCUSDT", "stale": False}

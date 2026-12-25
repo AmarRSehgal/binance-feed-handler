@@ -55,7 +55,7 @@ python python/feed_handler.py --max-symbols 10
 
 Same CLI flags, same WebSocket protocol, same ports, plus two things the Rust port does not have yet:
 
-- `--record capture.jsonl` appends every venue frame and REST snapshot, in the order the book saw them. `python python/replay.py capture.jsonl` drives the same `apply_event` the live loop uses and reports gaps, crossed books, unverified bridges and events/s, so a gap/resync incident can be reproduced offline. Reconnect and stale-sweep resets are not recorded, so a capture that spans one replays with an extra gap.
+- `--record capture.jsonl` appends every venue frame, REST snapshot and book reset (reconnect or stale sweep), in the order the book saw them. `python python/replay.py capture.jsonl` drives the same `apply_event` the live loop uses and reports gaps, crossed books, unverified bridges and events/s, so a gap/resync incident can be reproduced offline.
 - `/metrics` exposes `bfh_latency_ms` as a histogram (event time to receive time, all shards), and `/stats` and the stats line report p50/p99 from it as bucket upper bounds.
 
 Replay throughput, measured on a synthetic capture (50 symbols, 500-level books, 200k diffs of 20 levels, one M-series core): **26.5k events/s** including JSON parsing. That is the Python book, not the Rust one, and not a live-feed number.
@@ -63,7 +63,7 @@ Replay throughput, measured on a synthetic capture (50 symbols, 500-level books,
 ### Tests
 
 ```bash
-# Python (68 tests)
+# Python (72 tests)
 pip install -r python/requirements-dev.txt
 python -m pytest tests/python/ -v
 
@@ -122,7 +122,7 @@ The `need_first_event` escape hatch covers that unproven path: nothing straddles
 
 Stats line every 10s:
 ```
-shards=6/6 | books: 568 live, 2 buffering | msgs=184920 | pub: 92100 bbo, 45300 book | snaps=570 | latency=45ms | gaps=0 crossed=0 dropped=0
+shards=6/6 | books: 568 live, 2 buffering | msgs=184920 | pub: 92100 bbo, 45300 book | snaps=570 | latency=45ms p50<=50 p99<=100 | gaps=0 crossed=0 dropped=0
 ```
 
 `/health` answers **200 when healthy and 503 when not** (all shards connected and >50% of books live), so an orchestrator probe can act on the status code alone. `/stats` returns the full breakdown as JSON, including per-queue `dropped` counters, `total_unverified_bridges`, and the live `subscribers` count. `/metrics` exposes the same numbers in Prometheus text format; `bfh_sequence_gaps_total` and `bfh_dropped_total` are the two worth alerting on.
@@ -155,10 +155,12 @@ All four surfaces (`/health`, `/stats`, `/metrics`, the stats line) derive from 
    --record cap.jsonl` for ten minutes, then `python python/replay.py
    cap.jsonl`. Done when: replay reports the same gap and crossed counts as the
    live `/stats`, and a real events/s figure replaces the synthetic 26.5k.
-3. **Record resets.** Reconnect and stale-sweep resets are not written to the
-   capture, so a capture spanning one replays with an extra gap. How: write a
-   `{"e": "reset", "s": symbol}` line where `run_shard` and `take_stale_books`
-   reset a book, and handle it in `apply_event`.
+3. **Replay a real session.** The end-state test (`tests/python/test_replay.py`:
+   replayed book equals the venue's final book after lost and redelivered
+   diffs, disconnects and stale sweeps) runs on a generated session, because
+   no real capture exists. How: trim the capture from item 2 to a few thousand
+   lines ending in a snapshot record, commit it under `tests/python/data/` and
+   assert the same equality. Done when: that test passes on venue data.
 4. **Integrity check cost.** `Book._check_integrity` takes `max(bids)` and
    `min(asks)` over the whole dict on every diff. How: track best bid/ask
    incrementally in `_apply_diff`. Done when: replay events/s on the same
@@ -168,6 +170,21 @@ All four surfaces (`/health`, `/stats`, `/metrics`, the stats line) derive from 
    under Known limitations above, still open.
 6. **Tardis converter** (owner decision, see Data sources): CSV to the
    `--record` line format, so replay can run on real history.
+7. **Latency in replay.** A capture keeps the venue event time `E` but not the
+   receive time, so `replay.py` cannot report p50/p99. How: write the receive
+   timestamp into each recorded line in `run_shard` and feed `E` to it through
+   `observe_latency` in `replay()`. Done when: the replay summary carries the
+   same percentiles `/stats` showed live.
+8. **Check the stream host.** Binance's order-book page (read 2026-12-25) now
+   gives `wss://fstream.binance.com/public/stream` as the stream URL; the
+   default here is still `/ws`. The sync procedure on that page (drop
+   `u < lastUpdateId`, first event `U <= lastUpdateId <= u`, then `pu ==`
+   previous `u`, else re-snapshot) is what `book.py` does. How: from a
+   permitted network, connect to both and change the `--ws-base` default if
+   `/ws` is gone.
+9. **Run next to the venue** (owner decision, see Data sources). Done when:
+   `bfh_latency_ms` p50 is measured from there and reported beside this
+   machine's.
 
 ## Data sources
 
@@ -178,7 +195,10 @@ depth endpoints. Paid, not wired in (price read from tardis.dev on 2026-12-24):
 |---|---|---|
 | Tardis.dev, Perpetuals plan | Historical tick-level Binance Futures depth to feed `replay.py`: regression-test the book against real gap and resync incidents, and benchmark on a real message mix, without a live connection (which this network cannot make) | $700/mo Solo, $350/mo Academic; the first day of each month is free without a key |
 
-A converter from Tardis's CSV to the `--record` line format is the only code
+| A cloud host in the venue's region (Binance is commonly reported to run in AWS Tokyo; not verified here) | Cuts the event-time lag `bfh_latency_ms` measures, and is a network Binance does not answer with HTTP 451 | price unverified |
+
+Binance offers no colocation, so a nearby cloud host is the closest
+equivalent. A converter from Tardis's CSV to the `--record` line format is the only code
 that would need; it is not written.
 
 ## How I used AI

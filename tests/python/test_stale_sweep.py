@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "python")
 from decimal import Decimal
 
 from book import Book
+import feed_handler
 from feed_handler import take_stale_books
 
 D = Decimal
@@ -64,3 +65,35 @@ def test_mark_for_resync_clears_book_but_stays_buffering():
     assert b.last_update_id == 0
     # A depth event arriving now is buffered, not treated as a first event.
     assert b.on_depth(200, 210, 190, [], []) is None
+
+
+def test_stale_sweep_records_the_reset_it_performs(monkeypatch):
+    import asyncio
+    import io
+    import json
+
+    class Stop(Exception):
+        pass
+
+    naps = []
+
+    async def sleep(_delay):
+        naps.append(1)
+        if len(naps) == 2:
+            raise Stop
+
+    async def sync_book(_session, _book):
+        pass
+
+    capture = io.StringIO()
+    monkeypatch.setattr(feed_handler, "_record", capture)
+    monkeypatch.setattr(feed_handler, "sync_book", sync_book)
+    monkeypatch.setattr(feed_handler.asyncio, "sleep", sleep)
+    book = Book("BTCUSDT")
+    book.state = "live"
+    try:
+        asyncio.run(feed_handler.check_stale({"BTCUSDT": book}, None))
+    except Stop:
+        pass
+    assert book.state == "buffering"
+    assert json.loads(capture.getvalue()) == {"e": "reset", "s": "BTCUSDT", "stale": True}

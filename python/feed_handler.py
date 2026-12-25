@@ -142,7 +142,7 @@ def latency_quantile(counts: list[int], q: float) -> float | None:
 
 
 def apply_event(books: dict[str, Book], msg: dict) -> tuple[Book | None, str | None]:
-    """Route one venue message (or a recorded REST snapshot) into its book.
+    """Route one venue message (or a recorded REST snapshot or reset) into its book.
     Returns the book and what the caller owes it: "publish", "need_snapshot",
     "bbo", or None. Shared by the live shard loop and replay.py."""
     book = books.get(msg.get("s"))
@@ -158,7 +158,17 @@ def apply_event(books: dict[str, Book], msg: dict) -> tuple[Book | None, str | N
     if evt == "snapshot":
         book.on_snapshot(msg["lastUpdateId"], parse_levels(msg["bids"]),
                          parse_levels(msg["asks"]))
+    elif evt == "reset":
+        if msg["stale"]:
+            book.mark_for_resync()
+        else:
+            book.reset()
     return book, None
+
+
+def record_reset(symbol: str, stale: bool):
+    if _record:
+        _record.write(json.dumps({"e": "reset", "s": symbol, "stale": stale}) + "\n")
 
 
 # === REST ===
@@ -354,6 +364,7 @@ async def run_shard(shard_id: int, symbols: list[str], books: dict[str, Book],
             # This also re-arms the state machine before we re-subscribe.
             for sym in symbols:
                 books[sym].reset()
+                record_reset(sym, stale=False)
             for t in sync_tasks.values():
                 t.cancel()
             sync_tasks.clear()
@@ -596,12 +607,13 @@ async def log_stats(books: dict[str, Book], shard_infos: list[dict],
         t = gather_telemetry(books, shard_infos, start_time)
         logger.info(
             "shards=%d/%d | books: %d live, %d buffering | msgs=%d | "
-            "pub: %d bbo, %d book | snaps=%d | latency=%s p99<=%s | "
+            "pub: %d bbo, %d book | snaps=%d | latency=%s p50<=%s p99<=%s | "
             "gaps=%d crossed=%d dropped=%d",
             t.connected, len(t.shards), t.book_state("live"), t.book_state("buffering"),
             sum(s["msg_count"] for s in t.shards),
             t.bbo_published, t.book_published, t.snapshots,
             "n/a" if t.max_latency_ms is None else f"{t.max_latency_ms:.0f}ms",
+            latency_quantile(t.latency_counts, 0.5),
             latency_quantile(t.latency_counts, 0.99),
             t.gaps, t.crossed, t.total_dropped,
         )
@@ -639,6 +651,7 @@ async def check_stale(books: dict[str, Book], session: aiohttp.ClientSession):
         # be asked for, or recovery waits on a depth event that may be minutes
         # out on an illiquid symbol.
         for sym in take_stale_books(books, time.time()):
+            record_reset(sym, stale=True)
             task = asyncio.create_task(sync_book(session, books[sym]))
             resyncs.add(task)
             task.add_done_callback(resyncs.discard)
