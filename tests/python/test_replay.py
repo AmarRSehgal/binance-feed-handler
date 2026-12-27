@@ -37,6 +37,15 @@ def test_replay_reproduces_a_gap_and_the_resync_that_follows():
     assert got["publishes"] == 2 and got["unverified_bridges"] == 0
 
 
+def test_replay_reports_event_time_lag_only_for_lines_that_carry_recv():
+    lagged = [{**depth(i * 10 + 1, i * 10 + 10, i * 10), "E": 1000, "recv": 1000 + lag}
+              for i, lag in enumerate([3, 4, 4, 150])]
+    got, _ = replay(json.dumps(m) for m in lagged)
+    assert (got["latency_p50_ms"], got["latency_p99_ms"]) == (5, 200)
+    got, _ = replay([json.dumps({**depth(1, 10, 0), "E": 1000})])
+    assert (got["latency_p50_ms"], got["latency_p99_ms"]) == (None, None)
+
+
 def session(seed=7, n=3000):
     """A venue session with every sequencing fault the book must survive: lost
     diffs, redelivered diffs, a disconnect and a stale sweep. Returns the

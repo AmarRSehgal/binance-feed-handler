@@ -5,6 +5,7 @@ import io
 import json
 import os
 import sys
+import time
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "python"))
 
 import websockets
@@ -59,6 +60,9 @@ def test_shard_publishes_and_records_what_the_book_saw(monkeypatch):
     # capture replays to what the live loop did -- whether the second diff was
     # published live or absorbed by the snapshot's buffered replay.
     assert len(lines) == 4
+    frames = [json.loads(l) for l in lines if '"snapshot"' not in l]
+    assert [{k: v for k, v in f.items() if k != "recv"} for f in frames] == FRAMES[:3]
+    assert all(abs(f["recv"] / 1000 - time.time()) < 60 for f in frames)
     got, _ = replay(lines)
     assert got["publishes"] == book_q.qsize()
     assert (got["live"], got["gaps"], got["unverified_bridges"]) == (1, 0, 0)

@@ -55,7 +55,7 @@ python python/feed_handler.py --max-symbols 10
 
 Same CLI flags, same WebSocket protocol, same ports, plus two things the Rust port does not have yet:
 
-- `--record capture.jsonl` appends every venue frame, REST snapshot and book reset (reconnect or stale sweep), in the order the book saw them. `python python/replay.py capture.jsonl` drives the same `apply_event` the live loop uses and reports gaps, crossed books, unverified bridges and events/s, so a gap/resync incident can be reproduced offline.
+- `--record capture.jsonl` appends every venue frame, REST snapshot and book reset (reconnect or stale sweep), in the order the book saw them. `python python/replay.py capture.jsonl` drives the same `apply_event` the live loop uses and reports gaps, crossed books, unverified bridges and events/s, so a gap/resync incident can be reproduced offline. Each recorded frame carries `recv`, the receive time in ms, and replay reports the event-time lag p50/p99 from it in the same buckets as `/stats` (`null` for captures without `recv`, such as the spot fixture).
 - `/metrics` exposes `bfh_latency_ms` as a histogram (event time to receive time, all shards), and `/stats` and the stats line report p50/p99 from it as bucket upper bounds.
 
 Replay throughput, measured on a synthetic capture (50 symbols, 500-level books, 200k diffs of 20 levels, one M-series core): **26.5k events/s** including JSON parsing. That is the Python book, not the Rust one, and not a live-feed number. On the real spot capture in `tests/python/data/` (467 lines, one symbol, ~1,000 levels a side, 9 levels per diff) the median of 30 replays went from 1.6k-2.7k to 7.1k-8.7k events/s (two alternating rounds, noisy shared machine) when the integrity check stopped taking `max`/`min` over the whole book on every diff; the book now tracks its best bid and ask in `_apply_diff`. n is small: 467 events.
@@ -168,8 +168,9 @@ All four surfaces (`/health`, `/stats`, `/metrics`, the stats line) derive from 
    `apply_event` cannot route them yet; on spot an unstraddled snapshot is
    verified by the next diff, so `unverified_bridge_count` should not count it.
    Done when: `--venue spot --record` reproduces the fixture's shape and a
-   ten-minute run's replay matches live `/stats`. Rust needs the same rule.
-5. **Hold the snapshot until it is straddled.** `sync_book` hands a snapshot
+   ten-minute run's replay matches live `/stats`, latency percentiles
+   included (the fixture predates `recv`). Rust needs the same rule.
+4. **Hold the snapshot until it is straddled.** `sync_book` hands a snapshot
    to `on_snapshot` the moment it arrives, usually ahead of the stream, so the
    book goes live unverified (13 of 15 books, see Known limitations). The rule
    is written and tested as `sync_holding_snapshot` in
@@ -181,22 +182,17 @@ All four surfaces (`/health`, `/stats`, `/metrics`, the stats line) derive from 
    straddles and must still go live). Done when: a live run shows
    `bfh_unverified_bridges_total` near zero on active symbols; then
    `_need_first_event` can go, in Rust too.
-6. **A rejected snapshot throws the buffer away.** `Book.on_snapshot` clears
+5. **A rejected snapshot throws the buffer away.** `Book.on_snapshot` clears
    the buffer before it checks the bridge, so after "bridge broken" the diffs
    that would have straddled the next snapshot are gone and that one goes live
    unverified. How: clear only on success (Python and Rust together, the
    fuzzer covers this path). Done when: a rejected snapshot followed by a
    straddled one ends with `unverified_bridge_count == 0`.
-7. **Drop-oldest in Rust, warm standby connections**: described under Known
+6. **Drop-oldest in Rust, warm standby connections**: described under Known
    limitations above, still open.
-8. **Tardis converter** (owner decision, see Data sources): CSV to the
+7. **Tardis converter** (owner decision, see Data sources): CSV to the
    `--record` line format, so replay can run on real history.
-9. **Latency in replay.** A capture keeps the venue event time `E` but not the
-   receive time, so `replay.py` cannot report p50/p99. How: write the receive
-   timestamp into each recorded line in `run_shard` and feed `E` to it through
-   `observe_latency` in `replay()`. Done when: the replay summary carries the
-   same percentiles `/stats` showed live.
-10. **Run next to the venue** (owner decision, see Data sources). Done when:
+8. **Run next to the venue** (owner decision, see Data sources). Done when:
    `bfh_latency_ms` p50 is measured from there and reported beside this
    machine's.
 

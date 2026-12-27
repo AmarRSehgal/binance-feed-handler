@@ -323,7 +323,9 @@ async def run_shard(shard_id: int, symbols: list[str], books: dict[str, Book],
                     if book is None:
                         continue
                     if _record:
-                        _record.write(raw + "\n")
+                        # recv (ms) lets replay.py rebuild the event-time lag.
+                        msg["recv"] = round(info["last_msg_time"] * 1000)
+                        _record.write(json.dumps(msg) + "\n")
                     symbol = book.symbol
 
                     if "E" in msg:
