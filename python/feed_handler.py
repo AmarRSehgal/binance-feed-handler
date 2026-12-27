@@ -1,11 +1,11 @@
-"""Binance USD-M Futures feed handler.
+"""Binance feed handler: USD-M perpetuals by default, spot with --venue spot.
 
-Subscribes to all perpetual futures, maintains per-symbol order books,
-and publishes BBO + book updates to downstream consumers via asyncio queues.
+Maintains per-symbol order books and publishes BBO + book updates to
+downstream consumers via asyncio queues.
 
-Usage:
     python feed_handler.py                    # all ~570 perps
-    python feed_handler.py --max-symbols 10   # just 10 for testing
+    python feed_handler.py --max-symbols 10
+    python feed_handler.py --venue spot --symbols BTCUSDT
 """
 import argparse
 import asyncio
@@ -28,8 +28,16 @@ logger = logging.getLogger(__name__)
 
 # === CONFIGURATION ===
 
-BINANCE_FAPI = "https://fapi.binance.com"
-BINANCE_WS = "wss://fstream.binance.com/ws"
+# REST base, stream base. Spot is the market-data-only hosts: api.binance.com
+# and stream.binance.com answer HTTP 451 from some networks, these do not.
+# Snapshots are limit=500 on both: 10 of 2400 weight/min on futures, 25 of
+# 6000 on spot, so 4.0 req/s is 100% of either budget.
+VENUES = {
+    "futures": ("https://fapi.binance.com/fapi/v1", "wss://fstream.binance.com/ws"),
+    "spot": ("https://data-api.binance.vision/api/v3",
+             "wss://data-stream.binance.vision/ws"),
+}
+BINANCE_REST, BINANCE_WS = VENUES["futures"]
 
 MAX_SYMBOLS_PER_SHARD = 100
 SUBSCRIBE_BATCH_SIZE = 50
@@ -68,19 +76,14 @@ _book_dropped = 0
 # === SNAPSHOT PACING ===
 
 class SnapshotPacer:
-    """The only rate limit on /fapi/v1/depth, handing out slots in liquidity-rank
-    order.
+    """The only rate limit on depth snapshots, handing out slots in
+    liquidity-rank order.
 
-    Weight math: /fapi/v1/depth?limit=500 costs 10 request weight and the USD-M IP
-    budget is 2400 weight/minute, so 4.0 req/s is 100% of the budget. The 3.0
-    default leaves headroom for exchangeInfo/ticker and for the resnapshots that
-    gaps and staleness trigger during steady state. A ~570-symbol cold start is
-    therefore floor-bounded near 190s -- that is the venue's limit, not ours.
-
-    Which is why ORDER matters more than throughput. The previous pacer was a lock
-    plus a last-request timestamp, so slots went out in whatever order tasks
-    happened to contend, and BTCUSDT (rank 0 of 568) was as likely to be served at
-    second 180 as at second 1.
+    4.0 req/s is 100% of the venue's weight budget (see VENUES). The 3.0 default
+    leaves headroom for exchangeInfo/ticker and for the resnapshots that gaps
+    and staleness trigger in steady state, so a ~570-symbol cold start is
+    floor-bounded near 190s by the venue. That is why order matters more than
+    throughput: BTCUSDT is served first, not whenever its task wins a lock.
     """
 
     def __init__(self, rate: float):
@@ -148,7 +151,8 @@ def apply_event(books: dict[str, Book], msg: dict) -> tuple[Book | None, str | N
     book = books.get(msg.get("s"))
     if book is None:
         return None, None
-    evt = msg.get("e")
+    # Spot bookTicker frames carry no "e" (and no "E").
+    evt = msg.get("e", "bookTicker")
     if evt == "depthUpdate":
         return book, book.on_depth(msg["U"], msg["u"], msg.get("pu"),
                                    parse_levels(msg["b"]), parse_levels(msg["a"]))
@@ -183,20 +187,13 @@ def rank_by_volume(symbols: list[str], volumes: dict[str, float]) -> dict[str, i
 
 def pick_top_by_volume(symbols: list[str], volumes: dict[str, float], n: int) -> list[str]:
     """Keep the `n` highest-24h-quote-volume symbols, returned alphabetically so
-    shard assignment stays deterministic across restarts.
-
-    A plain symbols[:n] after an alphabetical sort is what this replaces: it
-    selected 1000BONK/1000FLOKI/AAVE/ACE... and never once included BTCUSDT, so
-    every capped test run exercised the thinnest books on the venue.
-    Symbols missing from the ticker response rank last; ties break on name.
-    """
+    shard assignment stays deterministic across restarts."""
     ranks = rank_by_volume(symbols, volumes)
     return sorted(s for s in symbols if ranks[s] < n)
 
 
 async def fetch_quote_volumes(session: aiohttp.ClientSession) -> dict[str, float]:
-    url = f"{BINANCE_FAPI}/fapi/v1/ticker/24hr"
-    async with session.get(url) as resp:
+    async with session.get(f"{BINANCE_REST}/ticker/24hr") as resp:
         resp.raise_for_status()
         data = await resp.json()
     return {t["symbol"]: float(t["quoteVolume"]) for t in data}
@@ -207,13 +204,13 @@ async def resolve_universe(session: aiohttp.ClientSession, max_symbols: int | No
                           ) -> tuple[list[str], dict[str, int]]:
     """The symbol set to track (alphabetical, for deterministic sharding) plus the
     order to snapshot it in (0 = snapshot first, ranked by 24h quote volume)."""
-    url = f"{BINANCE_FAPI}/fapi/v1/exchangeInfo"
-    async with session.get(url) as resp:
+    async with session.get(f"{BINANCE_REST}/exchangeInfo") as resp:
         resp.raise_for_status()
         data = await resp.json()
+    # Spot symbols have no contractType.
     symbols = sorted(
         s["symbol"] for s in data["symbols"]
-        if s["contractType"] == "PERPETUAL" and s["status"] == "TRADING"
+        if s.get("contractType", "PERPETUAL") == "PERPETUAL" and s["status"] == "TRADING"
     )
 
     if explicit:
@@ -221,7 +218,7 @@ async def resolve_universe(session: aiohttp.ClientSession, max_symbols: int | No
         # and look like a dead feed, so reject it at startup.
         unknown = [s for s in explicit if s not in set(symbols)]
         if unknown:
-            raise SystemExit(f"--symbols: not a trading USD-M perpetual: {', '.join(unknown)}")
+            raise SystemExit(f"--symbols: not trading on this venue: {', '.join(unknown)}")
         symbols = sorted(set(explicit))
 
     # One ticker call serves both the cap and the snapshot ordering. Fatal on
@@ -239,8 +236,8 @@ async def fetch_snapshot(session: aiohttp.ClientSession, symbol: str) -> dict:
 
     await _pacer.acquire(_snapshot_rank.get(symbol, 1 << 30))
 
-    url = f"{BINANCE_FAPI}/fapi/v1/depth"
-    async with session.get(url, params={"symbol": symbol, "limit": 500}) as resp:
+    async with session.get(f"{BINANCE_REST}/depth",
+                           params={"symbol": symbol, "limit": 500}) as resp:
         _snap_count += 1
         if resp.status == 429:
             retry_after = int(resp.headers.get("Retry-After", "10"))
@@ -332,7 +329,7 @@ async def run_shard(shard_id: int, symbols: list[str], books: dict[str, Book],
                         info["latency_ms"] = time.time() * 1000 - msg["E"]
                         observe_latency(info["latency_ms"])
 
-                    if msg["e"] == "depthUpdate":
+                    if msg.get("e") == "depthUpdate":
                         book.last_update_time = time.time()
                     if action == "need_snapshot":
                         _request_sync(symbol)
@@ -360,10 +357,8 @@ async def run_shard(shard_id: int, symbols: list[str], books: dict[str, Book],
             break
         except Exception as e:
             info["connected"] = False
-            # Unsync every book the moment the socket dies, not at the top of the
-            # next connect attempt: reconnect backoff runs up to 30s, and a book
-            # reported "live" during that window is a book whose depth is frozen.
-            # This also re-arms the state machine before we re-subscribe.
+            # Unsync every book now, not at the next connect attempt: backoff runs
+            # up to 30s, and a book reported "live" meanwhile has frozen depth.
             for sym in symbols:
                 books[sym].reset()
                 record_reset(sym, stale=False)
@@ -404,10 +399,8 @@ METRIC_FAMILIES = [
 
 @dataclass
 class Telemetry:
-    """One consistent read of everything the observability surfaces report, taken
-    in a single pass over the books. /health, /stats, /metrics and the periodic
-    stats line all derive from this, so they can never disagree -- and a new
-    counter is added in one place instead of four."""
+    """One read of the books that /health, /stats, /metrics and the stats line
+    all derive from, so they cannot disagree."""
     uptime_s: int
     shards: list[dict]
     connected: int
@@ -432,9 +425,7 @@ class Telemetry:
 
     @property
     def healthy(self) -> bool:
-        """Every shard connected and a majority of books live. Same predicate the
-        /health status code is derived from, so a liveness probe and a human
-        reading /health can never draw opposite conclusions."""
+        """Every shard connected and a majority of books live."""
         return self.connected == len(self.shards) and self.live > self.total // 2
 
     @property
@@ -547,7 +538,6 @@ def render_prometheus(t: Telemetry) -> str:
 
 async def start_health_server(books: dict[str, Book], shard_infos: list[dict],
                               port: int, start_time: float):
-    """HTTP health + stats + metrics endpoints using aiohttp."""
     from aiohttp import web
 
     async def health_handler(_req):
@@ -677,8 +667,10 @@ async def demo_consumer():
 
 async def main(max_symbols: int | None = None, port: int = 8080, ws_port: int = 8081,
                symbols_arg: list[str] | None = None,
-               snapshot_rate: float = SNAPSHOT_RATE_DEFAULT, record: str | None = None):
-    global _pacer, _snapshot_rank, _record
+               snapshot_rate: float = SNAPSHOT_RATE_DEFAULT, record: str | None = None,
+               venue: str = "futures"):
+    global _pacer, _snapshot_rank, _record, BINANCE_REST, BINANCE_WS
+    BINANCE_REST, BINANCE_WS = VENUES[venue]
     _pacer = SnapshotPacer(snapshot_rate)
     if record:
         _record = open(record, "a")
@@ -688,22 +680,18 @@ async def main(max_symbols: int | None = None, port: int = 8080, ws_port: int = 
         format="%(asctime)s.%(msecs)03d [%(levelname)s] %(name)s: %(message)s",
         datefmt="%H:%M:%S",
     )
-    logger.info("Starting Binance USD-M Futures Feed Handler")
+    logger.info("Starting Binance %s feed handler", venue)
 
     async with aiohttp.ClientSession() as session:
-        # Discover symbols
         symbols, _snapshot_rank = await resolve_universe(session, max_symbols, symbols_arg)
-        logger.info("Tracking %d perpetual symbols; snapshotting in liquidity "
+        logger.info("Tracking %d symbols; snapshotting in liquidity "
                     "order at %s/s", len(symbols), snapshot_rate)
 
-        # Create per-symbol books
         books = {sym: Book(sym) for sym in symbols}
 
-        # Create output queues (downstream consumers read from these)
         bbo_q: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_MAX)
         book_q: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_MAX)
 
-        # Shard symbols across WS connections
         shard_infos = []
         shard_tasks = []
         for i in range(0, len(symbols), MAX_SYMBOLS_PER_SHARD):
@@ -719,7 +707,6 @@ async def main(max_symbols: int | None = None, port: int = 8080, ws_port: int = 
             ))
         logger.info("Created %d WS shards", len(shard_infos))
 
-        # Start health server + publisher
         start_time = time.time()
         await start_health_server(books, shard_infos, port, start_time)
         logger.info("Health server on :%d", port)
@@ -732,7 +719,6 @@ async def main(max_symbols: int | None = None, port: int = 8080, ws_port: int = 
             asyncio.create_task(demo_consumer()),
         ]
 
-        # Wait for shutdown signal
         stop = asyncio.Event()
 
         def on_signal():
@@ -754,7 +740,8 @@ async def main(max_symbols: int | None = None, port: int = 8080, ws_port: int = 
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Binance USD-M Futures Feed Handler")
+    parser = argparse.ArgumentParser(description="Binance feed handler")
+    parser.add_argument("--venue", choices=VENUES, default="futures")
     parser.add_argument("--max-symbols", type=int, default=None,
                         help="Cap symbol count, taking the most liquid by 24h "
                              "quote volume (default: all perps)")
@@ -765,10 +752,10 @@ if __name__ == "__main__":
     parser.add_argument("--ws-port", type=int, default=8081, help="WebSocket server port")
     parser.add_argument("--snapshot-rate", type=float, default=SNAPSHOT_RATE_DEFAULT,
                         help="REST depth snapshots per second (4.0 is 100%% of the "
-                             "USD-M IP weight budget at limit=500)")
+                             "IP weight budget at limit=500)")
     parser.add_argument("--record", metavar="PATH",
                         help="Append every venue frame and REST snapshot to PATH "
                              "(JSON lines) for replay.py")
     args = parser.parse_args()
     asyncio.run(main(args.max_symbols, args.port, args.ws_port, args.symbols,
-                     args.snapshot_rate, args.record))
+                     args.snapshot_rate, args.record, args.venue))

@@ -149,3 +149,23 @@ def test_spot_gap_resyncs_and_a_snapshot_one_behind_the_next_diff_bridges():
     assert run(spot(32, 40)) == "need_snapshot"        # 31 lost
     run(snapshot(30))                      # buffered [32, 40] cannot bridge 30
     assert books["BTCUSDT"].state == "buffering"
+
+
+def test_spot_unstraddled_snapshot_is_proven_by_the_next_diff_not_counted():
+    spot = lambda U, u: {"e": "depthUpdate", "s": "BTCUSDT", "U": U, "u": u, "b": [], "a": []}
+    books = {"BTCUSDT": Book("BTCUSDT")}
+    run = lambda msg: apply_event(books, msg)[1]
+    run(spot(1, 10))
+    run(snapshot(50))                      # ahead of everything buffered
+    book = books["BTCUSDT"]
+    assert book.state == "live" and book.unverified_bridge_count == 0
+    assert run(spot(45, 55)) == "publish"              # straddles 50
+    assert run(spot(57, 60)) == "need_snapshot" and book.gap_count == 1
+
+
+def test_spot_book_ticker_without_an_event_type_is_routed_as_bbo():
+    books = {"BTCUSDT": Book("BTCUSDT")}
+    ticker = {"u": 7, "s": "BTCUSDT", "b": "100", "B": "1", "a": "101", "A": "2"}
+    assert apply_event(books, ticker) == (books["BTCUSDT"], "bbo")
+    assert books["BTCUSDT"]._ticker_ask == Decimal("101")
+    assert apply_event(books, {"result": None, "id": 1}) == (None, None)

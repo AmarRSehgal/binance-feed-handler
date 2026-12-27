@@ -1,9 +1,4 @@
-"""Tests for symbol universe selection.
-
---max-symbols used to truncate an alphabetical sort, so a capped run tracked
-1000BONK/1000FLOKI/AAVE/... and never BTCUSDT -- testing only the thinnest
-books on the venue.
-"""
+"""--max-symbols keeps the most liquid symbols, not the alphabetically first."""
 import sys
 import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "python"))

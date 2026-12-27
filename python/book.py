@@ -1,4 +1,4 @@
-"""Per-symbol order book state machine for Binance Futures depth stream."""
+"""Per-symbol order book state machine for Binance depth diffs (futures and spot)."""
 import logging
 from collections import deque
 from decimal import Decimal
@@ -42,6 +42,7 @@ class Book:
         # not be proven because no buffered event straddled the snapshot.
         self.unverified_bridge_count = 0
         self._need_first_event = False
+        self._spot = False
         self._ticker_bid = Decimal(0)
         self._ticker_ask = Decimal(0)
         self._bbo_mismatch_count = 0
@@ -54,6 +55,7 @@ class Book:
         Returns "publish" if book was updated and should be published,
         "need_snapshot" if a REST snapshot should be fetched, or None.
         """
+        self._spot = pu is None
         if self.state == "uninitialized":
             self.state = "buffering"
             self._buffer_push((U, u, pu, bids, asks))
@@ -148,8 +150,10 @@ class Book:
         # We accept the next live event without a pu check (Binance Futures
         # draws U/u from a venue-wide counter, so pu will not line up with a
         # REST lastUpdateId). Counted so this stays visible rather than silent.
-        self._need_first_event = not applied_any
-        if not applied_any:
+        # Spot needs neither: its next live diff proves the bridge itself
+        # (U <= lastUpdateId + 1), see on_depth.
+        self._need_first_event = not applied_any and not self._spot
+        if self._need_first_event:
             self.unverified_bridge_count += 1
         self._bbo_mismatch_count = 0
 
