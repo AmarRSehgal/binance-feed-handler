@@ -175,14 +175,7 @@ All four surfaces (`/health`, `/stats`, `/metrics`, the stats line) derive from 
    timestamp into each recorded line in `run_shard` and feed `E` to it through
    `observe_latency` in `replay()`. Done when: the replay summary carries the
    same percentiles `/stats` showed live.
-8. **Check the stream host.** Binance's order-book page (read 2026-12-25) now
-   gives `wss://fstream.binance.com/public/stream` as the stream URL; the
-   default here is still `/ws`. The sync procedure on that page (drop
-   `u < lastUpdateId`, first event `U <= lastUpdateId <= u`, then `pu ==`
-   previous `u`, else re-snapshot) is what `book.py` does. How: from a
-   permitted network, connect to both and change the `--ws-base` default if
-   `/ws` is gone.
-9. **Run next to the venue** (owner decision, see Data sources). Done when:
+8. **Run next to the venue** (owner decision, see Data sources). Done when:
    `bfh_latency_ms` p50 is measured from there and reported beside this
    machine's.
 
@@ -200,6 +193,23 @@ depth endpoints. Paid, not wired in (price read from tardis.dev on 2026-12-24):
 Binance offers no colocation, so a nearby cloud host is the closest
 equivalent. A converter from Tardis's CSV to the `--record` line format is the only code
 that would need; it is not written.
+
+### Reachability from this machine (2026-12-26)
+
+| Endpoint | Result |
+|---|---|
+| `wss://fstream.binance.com/public/stream?streams=btcusdt@depth@100ms` (futures, documented host) | 101, frames arrive |
+| `wss://fstream.binance.com/ws/btcusdt@depth@100ms` (futures, the default here) | 101, frames arrive |
+| `https://fapi.binance.com/fapi/v1/depth` (futures snapshot) | HTTP 451 |
+| `https://api.binance.com/api/v3/depth` (spot snapshot) | HTTP 451 |
+| `wss://stream.binance.com:9443/ws/btcusdt@depth@100ms` (spot) | handshake refused, HTTP 451 |
+| `https://data-api.binance.vision/api/v3/depth` (spot snapshot, market-data-only host) | HTTP 200 |
+| `wss://data-stream.binance.vision/ws/btcusdt@depth@100ms` (spot, market-data-only host) | 101, frames arrive |
+
+Both futures stream paths answer, so the `/ws` default stands. Futures diffs
+arrive but a futures book cannot sync here, because the snapshot is refused;
+spot is fully reachable through the `binance.vision` hosts. The 451s are not
+worked around.
 
 ## How I used AI
 
