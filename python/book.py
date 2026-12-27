@@ -116,9 +116,9 @@ class Book:
         self.snapshot_count += 1
 
         applied_any = False
-        buffered = list(self.buffer)
-        self.buffer.clear()
-        for buf_U, buf_u, buf_pu, buf_bids, buf_asks in buffered:
+        # The buffer is cleared only once the book is live: after a rejection
+        # these diffs are what the next snapshot's bridge is proven against.
+        for buf_U, buf_u, buf_pu, buf_bids, buf_asks in self.buffer:
             if buf_u < last_update_id:
                 continue
             if buf_pu is None:
@@ -157,6 +157,7 @@ class Book:
             self.state = "buffering"
             return False
 
+        self.buffer.clear()
         logger.info("%s: LIVE (%d bids, %d asks) [snapshot #%d]",
                     self.symbol, len(self.bids), len(self.asks), self.snapshot_count)
         return True

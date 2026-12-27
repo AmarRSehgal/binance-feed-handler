@@ -292,6 +292,16 @@ def test_snapshot_bridge_broken_is_rejected():
     assert D("99") not in b.bids
 
 
+def test_rejected_snapshot_keeps_the_buffer_for_the_next_one():
+    b = Book("TEST")
+    b.on_depth(200, 210, 190, make_levels([("99", "1")]), [])
+    assert b.on_snapshot(100, make_levels([("100", "1")]), make_levels([("101", "1")])) is False
+    assert b.on_snapshot(205, make_levels([("100", "1")]), make_levels([("101", "1")])) is True
+    assert b.unverified_bridge_count == 0 and not b.buffer
+    assert b.last_update_id == 210 and b.bids[D("99")] == D("1")
+    assert b.on_depth(211, 220, 210, [], []) == "publish"
+
+
 def test_snapshot_bridge_straddling_event_is_accepted():
     """U <= lastUpdateId <= u: the documented bridge holds, so go live."""
     b = Book("TEST")
