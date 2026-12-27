@@ -149,18 +149,26 @@ All four surfaces (`/health`, `/stats`, `/metrics`, the stats line) derive from 
    `bfh_latency_ms` to `feed_handler.rs` (`METRIC_FAMILIES`, the render
    function and its test). Done when: both `METRIC_FAMILIES` lists match again
    and the cross-language fuzzer passes.
-2. **Run `--record` against the live venue.** Binance answers HTTP 451 from
-   this network, so the recorder is covered only by the mock-venue test. How:
+2. **Record a futures session.** `fapi.binance.com/fapi/v1/depth` answers
+   HTTP 451 from this network (the futures streams do not), so no futures book
+   can sync here and `--record` is covered only by the mock-venue test. How:
    from a permitted network, `python python/feed_handler.py --max-symbols 10
    --record cap.jsonl` for ten minutes, then `python python/replay.py
    cap.jsonl`. Done when: replay reports the same gap and crossed counts as the
-   live `/stats`, and a real events/s figure replaces the synthetic 26.5k.
-3. **Replay a real session.** The end-state test (`tests/python/test_replay.py`:
-   replayed book equals the venue's final book after lost and redelivered
-   diffs, disconnects and stale sweeps) runs on a generated session, because
-   no real capture exists. How: trim the capture from item 2 to a few thousand
-   lines ending in a snapshot record, commit it under `tests/python/data/` and
-   assert the same equality. Done when: that test passes on venue data.
+   live `/stats`, and a trimmed capture ending in a snapshot record sits beside
+   `tests/python/data/spot_btcusdt.jsonl` with the same end-state test.
+3. **Spot mode in the feed handler.** `book.py` and `replay.py` handle spot
+   diffs (no `pu`; `U <= last u + 1`), proven on a real capture, but
+   `feed_handler.py` only speaks futures, so the spot fixture was recorded by
+   a one-off script (46 s of `btcusdt@depth@100ms` from
+   `data-stream.binance.vision`, snapshots from `data-api.binance.vision`).
+   Why: spot is the only venue this machine can sync end to end. How: a
+   `--venue spot` switch for the REST base, `/api/v3` paths and weights in
+   `SnapshotPacer`, and spot `bookTicker` frames, which carry no `e` field so
+   `apply_event` cannot route them yet; on spot an unstraddled snapshot is
+   verified by the next diff, so `unverified_bridge_count` should not count it.
+   Done when: `--venue spot --record` reproduces the fixture's shape and a
+   ten-minute run's replay matches live `/stats`. Rust needs the same rule.
 4. **Integrity check cost.** `Book._check_integrity` takes `max(bids)` and
    `min(asks)` over the whole dict on every diff. How: track best bid/ask
    incrementally in `_apply_diff`. Done when: replay events/s on the same
@@ -182,7 +190,7 @@ All four surfaces (`/health`, `/stats`, `/metrics`, the stats line) derive from 
 ## Data sources
 
 Everything used is free and keyless: Binance's public USD-M websocket and REST
-depth endpoints. Paid, not wired in (price read from tardis.dev on 2026-12-24):
+depth endpoints, and for the replay fixture the public spot market-data hosts. Paid, not wired in (price read from tardis.dev on 2026-12-24):
 
 | Source | What it would add | Cost |
 |---|---|---|

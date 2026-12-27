@@ -150,7 +150,7 @@ def apply_event(books: dict[str, Book], msg: dict) -> tuple[Book | None, str | N
         return None, None
     evt = msg.get("e")
     if evt == "depthUpdate":
-        return book, book.on_depth(msg["U"], msg["u"], msg["pu"],
+        return book, book.on_depth(msg["U"], msg["u"], msg.get("pu"),
                                    parse_levels(msg["b"]), parse_levels(msg["a"]))
     if evt == "bookTicker":
         book.set_ticker_bbo(Decimal(msg["b"]), Decimal(msg["a"]))

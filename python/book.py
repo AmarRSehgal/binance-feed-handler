@@ -65,7 +65,17 @@ class Book:
         if u <= self.last_update_id:
             return None
 
-        if self._need_first_event:
+        if pu is None:
+            # Spot: no pu, and U/u are per symbol, so one check proves both the
+            # snapshot bridge (U <= lastUpdateId + 1) and the chain (U == prev u + 1).
+            # The same test guards the buffered replay in on_snapshot.
+            if U > self.last_update_id + 1:
+                self.gap_count += 1
+                logger.warning("%s: sequence gap (expected U<=%d, got %d) [#%d]",
+                               self.symbol, self.last_update_id + 1, U, self.gap_count)
+                self._to_buffering(U, u, pu, bids, asks)
+                return "need_snapshot"
+        elif self._need_first_event:
             # Only set when NO buffered event straddled the snapshot, so there is
             # nothing to chain pu against: last_update_id is a REST lastUpdateId,
             # not a stream 'u'. Binance Futures draws U/u/pu from a venue-wide
@@ -106,7 +116,13 @@ class Book:
         for buf_U, buf_u, buf_pu, buf_bids, buf_asks in buffered:
             if buf_u < last_update_id:
                 continue
-            if not applied_any:
+            if buf_pu is None:
+                if buf_U > self.last_update_id + 1:
+                    logger.warning("%s: spot bridge or chain broken (U=%d > %d), "
+                                   "re-snapshotting", self.symbol, buf_U,
+                                   self.last_update_id + 1)
+                    return False
+            elif not applied_any:
                 # Binance's documented bridge: the first replayed event must
                 # straddle the snapshot (U <= lastUpdateId <= u). u >= lui is
                 # already true here, so only U needs checking. If U > lui the

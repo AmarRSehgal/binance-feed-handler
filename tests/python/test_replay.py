@@ -106,3 +106,37 @@ def test_update_ids_never_go_backwards_and_the_live_book_never_crosses():
             assert book.last_update_id >= last
             assert max(book.bids) < min(book.asks)
             last = book.last_update_id
+
+
+def test_real_spot_session_ends_on_the_venue_book():
+    """A recorded Binance spot session (data-stream.binance.vision, 2026-12-26):
+    diffs, the REST snapshot that synced them, and a closing snapshot preceded
+    by the diff that straddles it. Snapshot + straddling diff is the venue's
+    book at that diff's u, which the replayed book must equal."""
+    path = os.path.join(os.path.dirname(__file__), "data", "spot_btcusdt.jsonl")
+    with open(path) as fh:
+        lines = fh.read().splitlines()
+    got, books = replay(lines[:-1])
+    venue = {"BTCUSDT": Book("BTCUSDT")}
+    for line in lines[-2:]:
+        apply_event(venue, json.loads(line))
+    book, venue = books["BTCUSDT"], venue["BTCUSDT"]
+    assert got["events"] > 400
+    assert (got["live"], got["gaps"], got["crossed"]) == (1, 0, 0)
+    assert venue.state == "live" and venue.unverified_bridge_count == 0
+    assert book.last_update_id == venue.last_update_id
+    assert book.top_levels(20) == venue.top_levels(20)
+
+
+def test_spot_gap_resyncs_and_a_snapshot_one_behind_the_next_diff_bridges():
+    spot = lambda U, u: {"e": "depthUpdate", "s": "BTCUSDT", "U": U, "u": u, "b": [], "a": []}
+    books = {"BTCUSDT": Book("BTCUSDT")}
+    run = lambda msg: apply_event(books, msg)[1]
+    assert run(spot(1, 10)) == "need_snapshot"
+    run(spot(11, 20))
+    run(snapshot(10))                      # U == lastUpdateId + 1 bridges
+    assert books["BTCUSDT"].state == "live" and books["BTCUSDT"].last_update_id == 20
+    assert run(spot(21, 30)) == "publish"
+    assert run(spot(32, 40)) == "need_snapshot"        # 31 lost
+    run(snapshot(30))                      # buffered [32, 40] cannot bridge 30
+    assert books["BTCUSDT"].state == "buffering"
