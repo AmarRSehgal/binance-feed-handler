@@ -169,17 +169,34 @@ All four surfaces (`/health`, `/stats`, `/metrics`, the stats line) derive from 
    verified by the next diff, so `unverified_bridge_count` should not count it.
    Done when: `--venue spot --record` reproduces the fixture's shape and a
    ten-minute run's replay matches live `/stats`. Rust needs the same rule.
-5. **Prove the snapshot bridge** (hold in `buffering` until the straddling
-   event arrives), **drop-oldest in Rust**, warm standby connections: described
-   under Known limitations above, still open.
-6. **Tardis converter** (owner decision, see Data sources): CSV to the
+5. **Hold the snapshot until it is straddled.** `sync_book` hands a snapshot
+   to `on_snapshot` the moment it arrives, usually ahead of the stream, so the
+   book goes live unverified (13 of 15 books, see Known limitations). The rule
+   is written and tested as `sync_holding_snapshot` in
+   `tests/python/test_book.py` (snapshot newer than the buffer: wait; straddled:
+   live at once; older: reject), with no change to `Book`. Not wired in because
+   no futures snapshot can be fetched from this network to verify it live. How:
+   in `sync_book`, wait until `book.buffer[-1]` reaches `lastUpdateId` before
+   calling `on_snapshot`, with a bounded wait (a symbol with no flow never
+   straddles and must still go live). Done when: a live run shows
+   `bfh_unverified_bridges_total` near zero on active symbols; then
+   `_need_first_event` can go, in Rust too.
+6. **A rejected snapshot throws the buffer away.** `Book.on_snapshot` clears
+   the buffer before it checks the bridge, so after "bridge broken" the diffs
+   that would have straddled the next snapshot are gone and that one goes live
+   unverified. How: clear only on success (Python and Rust together, the
+   fuzzer covers this path). Done when: a rejected snapshot followed by a
+   straddled one ends with `unverified_bridge_count == 0`.
+7. **Drop-oldest in Rust, warm standby connections**: described under Known
+   limitations above, still open.
+8. **Tardis converter** (owner decision, see Data sources): CSV to the
    `--record` line format, so replay can run on real history.
-7. **Latency in replay.** A capture keeps the venue event time `E` but not the
+9. **Latency in replay.** A capture keeps the venue event time `E` but not the
    receive time, so `replay.py` cannot report p50/p99. How: write the receive
    timestamp into each recorded line in `run_shard` and feed `E` to it through
    `observe_latency` in `replay()`. Done when: the replay summary carries the
    same percentiles `/stats` showed live.
-8. **Run next to the venue** (owner decision, see Data sources). Done when:
+10. **Run next to the venue** (owner decision, see Data sources). Done when:
    `bfh_latency_ms` p50 is measured from there and reported beside this
    machine's.
 

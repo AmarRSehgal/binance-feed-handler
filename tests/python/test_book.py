@@ -320,3 +320,52 @@ def test_buffer_overflow_drops_are_counted():
     for i in range(BUFFER_MAX + 7):
         b.on_depth(i * 10 + 1, i * 10 + 10, i * 10, [], [])
     assert b.buffer_dropped == 7
+
+
+# The bridge proof the live loop does not yet do (README, Future work): hold a
+# fetched snapshot until a buffered diff reaches its lastUpdateId, so on_snapshot
+# always sees the straddling event and never takes the unverified path.
+
+def sync_holding_snapshot(b, lui, stream):
+    """Deliver the snapshot only once the buffer has reached lui. Returns
+    on_snapshot's verdict, or None if the stream ended first (still held)."""
+    for U, u, pu, bids in stream:
+        if b.buffer and b.buffer[-1][1] >= lui:
+            break
+        b.on_depth(U, u, pu, make_levels(bids), [])
+    if not b.buffer or b.buffer[-1][1] < lui:
+        return None
+    return b.on_snapshot(lui, make_levels([("100", "1")]), make_levels([("101", "1")]))
+
+
+STREAM = [(1, 10, 0, [("99", "1")]), (11, 20, 10, [("98", "2")]),
+          (21, 30, 20, [("97", "3")]), (31, 40, 30, [("96", "4")])]
+
+
+def test_held_snapshot_newer_than_the_buffer_waits_for_the_straddling_diff():
+    b = Book("TEST")
+    assert sync_holding_snapshot(b, 25, STREAM[:2]) is None
+    assert b.state == "buffering" and not b.bids
+    assert sync_holding_snapshot(b, 25, STREAM[2:]) is True     # [21, 30] straddles 25
+    assert b.state == "live" and b.unverified_bridge_count == 0
+    assert not b._need_first_event and b.last_update_id == 30
+    # [1, 10] and [11, 20] predate the snapshot and are not applied.
+    assert b.bids == {D("100"): D("1"), D("97"): D("3")}
+    assert b.on_depth(31, 40, 30, [], []) == "publish"
+    assert b.on_depth(45, 50, 44, [], []) == "need_snapshot"    # pu chain is armed
+
+
+def test_held_snapshot_straddled_on_arrival_goes_live_at_once():
+    b = Book("TEST")
+    for U, u, pu, bids in STREAM[:2]:
+        b.on_depth(U, u, pu, make_levels(bids), [])
+    assert sync_holding_snapshot(b, 15, STREAM[2:]) is True
+    assert b.unverified_bridge_count == 0 and b.last_update_id == 20
+    assert b.bids == {D("100"): D("1"), D("98"): D("2")}
+
+
+def test_held_snapshot_older_than_the_buffer_is_rejected_not_waited_on():
+    b = Book("TEST")
+    b.on_depth(*STREAM[1][:3], [], [])
+    assert sync_holding_snapshot(b, 5, STREAM[2:]) is False     # (5, 11) is lost
+    assert b.state == "buffering" and b.unverified_bridge_count == 0
