@@ -51,23 +51,41 @@ node tests/example_ws_client.js book BTCUSDT ETHUSDT
 ```bash
 pip install -r python/requirements.txt
 python python/feed_handler.py --max-symbols 10
+python python/feed_handler.py --venue spot --symbols BTCUSDT,ETHUSDT --record capture.jsonl
+python python/replay.py capture.jsonl
 ```
 
-Same CLI flags, same WebSocket protocol, same ports, plus two things the Rust port does not have yet:
+Same WebSocket protocol and ports as the Rust binary, and the same flags except `--ws-base` / `--fapi-base`. Python only:
 
-- `--record capture.jsonl` appends every venue frame, REST snapshot and book reset (reconnect or stale sweep), in the order the book saw them. `python python/replay.py capture.jsonl` drives the same `apply_event` the live loop uses and reports gaps, crossed books, unverified bridges and events/s, so a gap/resync incident can be reproduced offline. Each recorded frame carries `recv`, the receive time in ms, and replay reports the event-time lag p50/p99 from it in the same buckets as `/stats` (`null` for captures without `recv`, such as the spot fixture).
-- `/metrics` exposes `bfh_latency_ms` as a histogram (event time to receive time, all shards), and `/stats` and the stats line report p50/p99 from it as bucket upper bounds.
+- `--venue spot` tracks spot symbols through the market-data-only hosts (`data-api.binance.vision`, `data-stream.binance.vision`). Spot ids are per symbol and diffs carry no `pu`, so the book checks `U <= last u + 1`; an unstraddled snapshot is proven by the next diff and is not counted in `unverified_bridge_count`. `--max-symbols` ranks by raw `quoteVolume` across quote assets, so on spot pass `--symbols` (see Future work).
+- `--record capture.jsonl` appends every venue frame (with `recv`, the receive time in ms), REST snapshot and book reset in the order the book saw them. `replay.py` drives the same `apply_event` as the live loop and reports gaps, crossed books, unverified bridges, events/s and event-time lag p50/p99 in the `/stats` buckets (`null` for captures without `recv`, such as the spot fixture).
+- `/metrics` exposes `bfh_latency_ms` as a histogram (event time to receive time, all shards); `/stats` and the stats line report p50/p99 from it as bucket upper bounds.
 
-Replay throughput, measured on a synthetic capture (50 symbols, 500-level books, 200k diffs of 20 levels, one M-series core): **26.5k events/s** including JSON parsing. That is the Python book, not the Rust one, and not a live-feed number. On the real spot capture in `tests/python/data/` (467 lines, one symbol, ~1,000 levels a side, 9 levels per diff) the median of 30 replays went from 1.6k-2.7k to 7.1k-8.7k events/s (two alternating rounds, noisy shared machine) when the integrity check stopped taking `max`/`min` over the whole book on every diff; the book now tracks its best bid and ask in `_apply_diff`. n is small: 467 events.
+Spot, live from this machine on 2026-12-27 (one run each):
+
+| Run | Frames recorded | Snapshots | Gaps / crossed / unverified | Live books equal replay | Lag p50 / p99 |
+|---|---|---|---|---|---|
+| `--symbols BTCUSDT,ETHUSDT`, 73 s | 12,064 (1,430 diffs, 10,634 bookTicker) | 2 | 0 / 0 / 0 | 2 of 2, every level and `last_update_id` | <=50 / <=50 ms |
+| `--max-symbols 5`, 71 s | 844 (505 diffs, 339 bookTicker) | 5 | 0 / 0 / 0 | 5 of 5 | <=50 / <=50 ms |
+
+In both runs replay reproduced the live `/stats` counters (publishes 1,421 and 497, snapshots, latency buckets). Against the venue (first run, one check): a REST snapshot fetched mid-run plus the diff that straddles it equals the replayed book cut at that diff over the top 200 levels a side. The bookTicker cross-check forced no resync.
+
+Replay throughput (Python book, JSON parsing included, one M-series core; not a live-feed number):
+
+| Capture | Events/s |
+|---|---|
+| Synthetic: 50 symbols, 500-level books, 200k diffs of 20 levels | 26.5k |
+| Spot fixture in `tests/python/data/`: 467 events, ~1,000 levels a side | 7.1k-8.7k (median of 30, two rounds); 1.6k-2.7k before the book tracked its best bid/ask incrementally |
 
 ### Tests
 
 ```bash
-# Python (72 tests)
+# Python (81 tests)
 pip install -r python/requirements-dev.txt
 python -m pytest tests/python/ -v
 
-# Rust (44 unit + 1 end-to-end reconnect/resync test against a mock venue)
+# Rust (44 unit + 1 end-to-end reconnect/resync test against a mock venue; not runnable on
+# the machine the Python port was last changed on, see Future work 1)
 cd rust && cargo test && cd ..
 
 # Cross-language: 5 deterministic scenarios + a differential fuzzer that drives
@@ -131,7 +149,7 @@ All four surfaces (`/health`, `/stats`, `/metrics`, the stats line) derive from 
 
 ## Known limitations / what I'd do with more time
 
-- **Rust latency is still a last-value gauge.** The Python port has the `bfh_latency_ms` histogram and `--record`/`replay.py`; the Rust port has neither, so `METRIC_FAMILIES` currently differs by that one family. Both were written on a machine with no Rust toolchain and where Binance answers HTTP 451, so the Rust side was left alone rather than edited unverified, and `--record` has only been exercised through `replay.py` tests, not against the live venue.
+- **The Rust port is behind the Python one.** Python has the `bfh_latency_ms` histogram, `--record`/`replay.py`, spot mode and the rejected-snapshot fix; Rust has none of them, because they were written on a machine with no Rust toolchain and the Rust source was left alone rather than edited unverified. `METRIC_FAMILIES` differs by one family and the differential fuzzer will disagree until Future work 1 lands.
 - **No warm standby connections.** On disconnect, there's a cold reconnect + re-subscribe + re-snapshot cycle. Shadow connections pre-buffering would give instant failover.
 - **The snapshot bridge is provable but is not being proved.** On an unstraddled snapshot the book goes live immediately and accepts one unverified event. Measured, the straddling event arrives 26-70ms later, so staying in `buffering` until it does would prove `U <= lastUpdateId <= u` on every active symbol and let `need_first_event` be deleted. Needs a third `on_snapshot` outcome (hold, don't refetch) plus a bounded fallback -- a symbol with no flow at all (e.g. `ALPACAUSDT`, whose `lastUpdateId` is 71bn ids behind the counter) will never produce a straddling event and must still go live.
 - **No message compression.** `permessage-deflate` would cut bandwidth at the cost of CPU.
@@ -142,69 +160,139 @@ All four surfaces (`/health`, `/stats`, `/metrics`, the stats line) derive from 
 
 ## Future work
 
-1. **Verify and port on a machine with a Rust toolchain.** The Python port
-   gained a latency histogram, `--record` and `replay.py` on a machine with no
-   cargo, so the Rust side was not built, tested or changed. How: `cd rust &&
+1. **Apply the rejected-snapshot fix to Rust.** Python's `Book.on_snapshot`
+   now keeps the buffer when it rejects a snapshot, so the next snapshot is
+   straddled instead of going live unverified; Rust still drains it first.
+   Why: the two books disagree on that path (all 8 fuzz seeds x 8,000 steps
+   change their Python digest with the fix), so
+   `tests/cross_language_comparison.py` fails until this lands. The patch
+   below applies cleanly once its three-space indent is stripped (`git apply
+   --check`) but has never been compiled.
+   Done when: `cargo test` passes with the new test and the fuzzer matches on
+   40 seeds x 8,000 steps.
+
+   ```diff
+   --- a/rust/src/book.rs
+   +++ b/rust/src/book.rs
+   @@ -177,8 +177,10 @@
+            self.snapshot_count += 1;
+
+            let mut applied_any = false;
+   -        // Drain the buffer into a local vec to avoid borrow issues.
+   -        let buffered: Vec<_> = self.buffer.drain(..).collect();
+   +        // Taken, not drained: a rejected snapshot puts the buffer back, because
+   +        // these diffs are what the next snapshot's bridge is proven against.
+   +        let buffered = std::mem::take(&mut self.buffer);
+   +        let mut bridged = true;
+            for (buf_big_u, buf_u, buf_pu, buf_bids, buf_asks) in &buffered {
+                if *buf_u < last_update_id {
+                    continue;
+   @@ -194,14 +196,20 @@
+                            "{}: snapshot bridge broken (U={} > lastUpdateId={}), re-snapshotting",
+                            self.symbol, buf_big_u, last_update_id
+                        );
+   -                    return false;
+   +                    bridged = false;
+   +                    break;
+                    }
+                } else if *buf_pu != self.last_update_id {
+                    debug!("{}: pu gap in buffer during sync", self.symbol);
+   -                return false;
+   +                bridged = false;
+   +                break;
+                }
+                applied_any = true;
+                self.apply_diff(buf_bids, buf_asks, *buf_u);
+   +        }
+   +        if !bridged {
+   +            self.buffer = buffered;
+   +            return false;
+            }
+
+            self.state = BookState::Live;
+   @@ -217,6 +225,7 @@
+
+            if !self.check_integrity() {
+                self.state = BookState::Buffering;
+   +            self.buffer = buffered;
+                return false;
+            }
+
+   @@ -640,6 +649,17 @@
+        }
+
+        #[test]
+   +    fn test_rejected_snapshot_keeps_the_buffer_for_the_next_one() {
+   +        let mut b = Book::new("TEST".to_string());
+   +        b.on_depth(200, 210, 190, make_levels(&[("99", "1")]), vec![]);
+   +        assert!(!b.on_snapshot(100, &make_levels(&[("100", "1")]), &make_levels(&[("101", "1")])));
+   +        assert!(b.on_snapshot(205, &make_levels(&[("100", "1")]), &make_levels(&[("101", "1")])));
+   +        assert_eq!(b.unverified_bridge_count, 0);
+   +        assert_eq!(b.last_update_id, 210);
+   +        assert_eq!(b.bids.get(&dec!(99)), Some(&dec!(1)));
+   +    }
+   +
+   +    #[test]
+        fn test_snapshot_bridge_straddling_event_is_accepted() {
+            // U <= lastUpdateId <= u: the documented bridge holds, so go live.
+            let mut b = Book::new("TEST".to_string());
+   ```
+2. **Port the rest to Rust on a machine with a toolchain.** How: `cd rust &&
    cargo test`, run `tests/cross_language_comparison.py`, then add
    `bfh_latency_ms` to `feed_handler.rs` (`METRIC_FAMILIES`, the render
-   function and its test). Done when: both `METRIC_FAMILIES` lists match again
-   and the cross-language fuzzer passes.
-2. **Record a futures session.** `fapi.binance.com/fapi/v1/depth` answers
+   function and its test), and spot: `pu` as `Option<u64>` in `book.rs` with
+   the `U <= last u + 1` rule and no unverified count on spot, bookTicker
+   frames without `e`, `--venue`. Done when: both `METRIC_FAMILIES` lists
+   match and a spot fuzz scenario matches across languages.
+3. **Rank the spot universe in one currency.** `--venue spot --max-symbols 5`
+   picked BTCIDR, ETHIDR, USDCIDR, USDTARS and USDTIDR on 2026-12-27:
+   `rank_by_volume` compares `quoteVolume` across quote assets, and rupiah
+   volumes are numerically largest. It also drives snapshot order. How: in
+   `resolve_universe`, keep one quote asset on spot (`quoteAsset` from
+   `exchangeInfo`). Owner decision: which quote asset, USDT or a flag. Done
+   when: `--venue spot --max-symbols 5` includes BTCUSDT.
+4. **Longer spot soak and a fixture with `recv`.** The spot verification is
+   73 s and two symbols; it saw no gap, no resync and no reconnect, so those
+   paths are proven only on synthetic captures. How: `--venue spot --symbols
+   BTCUSDT,ETHUSDT,SOLUSDT --record cap.jsonl` for an hour, then `replay.py`.
+   Done when: replay matches live `/stats` across at least one resync, and a
+   trimmed capture with `recv` replaces `tests/python/data/spot_btcusdt.jsonl`
+   so the end-state test also pins latency percentiles.
+5. **Record a futures session.** `fapi.binance.com/fapi/v1/depth` answers
    HTTP 451 from this network (the futures streams do not), so no futures book
-   can sync here and `--record` is covered only by the mock-venue test. How:
-   from a permitted network, `python python/feed_handler.py --max-symbols 10
-   --record cap.jsonl` for ten minutes, then `python python/replay.py
-   cap.jsonl`. Done when: replay reports the same gap and crossed counts as the
-   live `/stats`, and a trimmed capture ending in a snapshot record sits beside
-   `tests/python/data/spot_btcusdt.jsonl` with the same end-state test.
-3. **Spot mode in the feed handler.** `book.py` and `replay.py` handle spot
-   diffs (no `pu`; `U <= last u + 1`), proven on a real capture, but
-   `feed_handler.py` only speaks futures, so the spot fixture was recorded by
-   a one-off script (46 s of `btcusdt@depth@100ms` from
-   `data-stream.binance.vision`, snapshots from `data-api.binance.vision`).
-   Why: spot is the only venue this machine can sync end to end. How: a
-   `--venue spot` switch for the REST base, `/api/v3` paths and weights in
-   `SnapshotPacer`, and spot `bookTicker` frames, which carry no `e` field so
-   `apply_event` cannot route them yet; on spot an unstraddled snapshot is
-   verified by the next diff, so `unverified_bridge_count` should not count it.
-   Done when: `--venue spot --record` reproduces the fixture's shape and a
-   ten-minute run's replay matches live `/stats`, latency percentiles
-   included (the fixture predates `recv`). Rust needs the same rule.
-4. **Hold the snapshot until it is straddled.** `sync_book` hands a snapshot
-   to `on_snapshot` the moment it arrives, usually ahead of the stream, so the
-   book goes live unverified (13 of 15 books, see Known limitations). The rule
-   is written and tested as `sync_holding_snapshot` in
-   `tests/python/test_book.py` (snapshot newer than the buffer: wait; straddled:
-   live at once; older: reject), with no change to `Book`. Not wired in because
-   no futures snapshot can be fetched from this network to verify it live. How:
-   in `sync_book`, wait until `book.buffer[-1]` reaches `lastUpdateId` before
+   can sync here and futures `--record` is covered only by the mock-venue
+   test. How: from a permitted network, `python python/feed_handler.py
+   --max-symbols 10 --record cap.jsonl` for ten minutes, then `replay.py`.
+   Done when: replay reports the same gap and crossed counts as the live
+   `/stats`, and a trimmed capture ending in a snapshot record sits beside the
+   spot fixture with the same end-state test.
+6. **Hold the futures snapshot until it is straddled.** `sync_book` hands a
+   snapshot to `on_snapshot` the moment it arrives, usually ahead of the
+   stream, so the book goes live unverified (13 of 15 books, see Design
+   decisions). The rule is written and tested as `sync_holding_snapshot` in
+   `tests/python/test_book.py` with no change to `Book`; it is not wired in
+   because no futures snapshot can be fetched from this network. How: in
+   `sync_book`, wait until `book.buffer[-1]` reaches `lastUpdateId` before
    calling `on_snapshot`, with a bounded wait (a symbol with no flow never
    straddles and must still go live). Done when: a live run shows
    `bfh_unverified_bridges_total` near zero on active symbols; then
    `_need_first_event` can go, in Rust too.
-5. **A rejected snapshot throws the buffer away.** `Book.on_snapshot` clears
-   the buffer before it checks the bridge, so after "bridge broken" the diffs
-   that would have straddled the next snapshot are gone and that one goes live
-   unverified. How: clear only on success (Python and Rust together, the
-   fuzzer covers this path). Done when: a rejected snapshot followed by a
-   straddled one ends with `unverified_bridge_count == 0`.
-6. **Drop-oldest in Rust, warm standby connections**: described under Known
-   limitations above, still open.
-7. **Tardis converter** (owner decision, see Data sources): CSV to the
-   `--record` line format, so replay can run on real history.
-8. **Run next to the venue** (owner decision, see Data sources). Done when:
+7. **Drop-oldest in Rust, warm standby connections**: described under Known
+   limitations, still open.
+8. **Tardis converter** (owner decision, see Data sources): CSV to the
+   `--record` line format, so replay can run on real futures history.
+9. **Run next to the venue** (owner decision, see Data sources). Done when:
    `bfh_latency_ms` p50 is measured from there and reported beside this
-   machine's.
+   machine's (<=50 ms on spot, 2026-12-27).
 
 ## Data sources
 
 Everything used is free and keyless: Binance's public USD-M websocket and REST
-depth endpoints, and for the replay fixture the public spot market-data hosts. Paid, not wired in (price read from tardis.dev on 2026-12-24):
+depth endpoints, and for spot the public market-data hosts. Paid, not wired in (price read from tardis.dev on 2026-12-24):
 
 | Source | What it would add | Cost |
 |---|---|---|
 | Tardis.dev, Perpetuals plan | Historical tick-level Binance Futures depth to feed `replay.py`: regression-test the book against real gap and resync incidents, and benchmark on a real message mix, without a live connection (which this network cannot make) | $700/mo Solo, $350/mo Academic; the first day of each month is free without a key |
-
 | A cloud host in the venue's region (Binance is commonly reported to run in AWS Tokyo; not verified here) | Cuts the event-time lag `bfh_latency_ms` measures, and is a network Binance does not answer with HTTP 451 | price unverified |
 
 Binance offers no colocation, so a nearby cloud host is the closest
@@ -225,8 +313,9 @@ that would need; it is not written.
 
 Both futures stream paths answer, so the `/ws` default stands. Futures diffs
 arrive but a futures book cannot sync here, because the snapshot is refused;
-spot is fully reachable through the `binance.vision` hosts. The 451s are not
-worked around.
+spot syncs end to end through the `binance.vision` hosts (`--venue spot`).
+The 451s are not worked around. Spot `depth?limit=500` costs 25 of 6000
+weight/min (response headers and `exchangeInfo`, 2026-12-27).
 
 ## How I used AI
 
