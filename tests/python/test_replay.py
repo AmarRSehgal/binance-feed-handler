@@ -104,7 +104,7 @@ def test_update_ids_never_go_backwards_and_the_live_book_never_crosses():
             last = 0
         if book.state == "live":
             assert book.last_update_id >= last
-            assert max(book.bids) < min(book.asks)
+            assert book.best_bid == max(book.bids) < min(book.asks) == book.best_ask
             last = book.last_update_id
 
 

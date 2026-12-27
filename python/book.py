@@ -25,6 +25,9 @@ class Book:
         self.symbol = symbol
         self.bids: dict[Decimal, Decimal] = {}
         self.asks: dict[Decimal, Decimal] = {}
+        # max(bids) / min(asks), maintained by _apply_diff; None when the side is empty.
+        self.best_bid: Decimal | None = None
+        self.best_ask: Decimal | None = None
         self.last_update_id = 0
         self.state = "uninitialized"
         self.buffer: deque = deque(maxlen=BUFFER_MAX)
@@ -107,6 +110,8 @@ class Book:
 
         self.bids = {p: q for p, q in bids if q > 0}
         self.asks = {p: q for p, q in asks if q > 0}
+        self.best_bid = max(self.bids, default=None)
+        self.best_ask = min(self.asks, default=None)
         self.last_update_id = last_update_id
         self.snapshot_count += 1
 
@@ -172,6 +177,7 @@ class Book:
     def reset(self):
         self.bids.clear()
         self.asks.clear()
+        self.best_bid = self.best_ask = None
         self.last_update_id = 0
         self.state = "uninitialized"
         self.buffer.clear()
@@ -194,25 +200,36 @@ class Book:
         self.buffer.append(event)
 
     def _apply_diff(self, bids, asks, u):
+        # A best price is rescanned only when its own level is deleted.
+        best = self.best_bid
         for price, qty in bids:
             if qty == 0:
                 self.bids.pop(price, None)
+                if price == best:
+                    best = None
             else:
                 self.bids[price] = qty
+                if best is not None and price > best:
+                    best = price
+        self.best_bid = max(self.bids, default=None) if best is None else best
+        best = self.best_ask
         for price, qty in asks:
             if qty == 0:
                 self.asks.pop(price, None)
+                if price == best:
+                    best = None
             else:
                 self.asks[price] = qty
+                if best is not None and price < best:
+                    best = price
+        self.best_ask = min(self.asks, default=None) if best is None else best
         self.last_update_id = u
 
     def _check_integrity(self) -> bool:
         """Returns False if book is detectably corrupt."""
-        if not self.bids or not self.asks:
+        book_bid, book_ask = self.best_bid, self.best_ask
+        if book_bid is None or book_ask is None:
             return True
-
-        book_bid = max(self.bids)
-        book_ask = min(self.asks)
 
         if book_bid >= book_ask:
             self.crossed_count += 1

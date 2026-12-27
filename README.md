@@ -58,7 +58,7 @@ Same CLI flags, same WebSocket protocol, same ports, plus two things the Rust po
 - `--record capture.jsonl` appends every venue frame, REST snapshot and book reset (reconnect or stale sweep), in the order the book saw them. `python python/replay.py capture.jsonl` drives the same `apply_event` the live loop uses and reports gaps, crossed books, unverified bridges and events/s, so a gap/resync incident can be reproduced offline.
 - `/metrics` exposes `bfh_latency_ms` as a histogram (event time to receive time, all shards), and `/stats` and the stats line report p50/p99 from it as bucket upper bounds.
 
-Replay throughput, measured on a synthetic capture (50 symbols, 500-level books, 200k diffs of 20 levels, one M-series core): **26.5k events/s** including JSON parsing. That is the Python book, not the Rust one, and not a live-feed number.
+Replay throughput, measured on a synthetic capture (50 symbols, 500-level books, 200k diffs of 20 levels, one M-series core): **26.5k events/s** including JSON parsing. That is the Python book, not the Rust one, and not a live-feed number. On the real spot capture in `tests/python/data/` (467 lines, one symbol, ~1,000 levels a side, 9 levels per diff) the median of 30 replays went from 1.6k-2.7k to 7.1k-8.7k events/s (two alternating rounds, noisy shared machine) when the integrity check stopped taking `max`/`min` over the whole book on every diff; the book now tracks its best bid and ask in `_apply_diff`. n is small: 467 events.
 
 ### Tests
 
@@ -169,10 +169,6 @@ All four surfaces (`/health`, `/stats`, `/metrics`, the stats line) derive from 
    verified by the next diff, so `unverified_bridge_count` should not count it.
    Done when: `--venue spot --record` reproduces the fixture's shape and a
    ten-minute run's replay matches live `/stats`. Rust needs the same rule.
-4. **Integrity check cost.** `Book._check_integrity` takes `max(bids)` and
-   `min(asks)` over the whole dict on every diff. How: track best bid/ask
-   incrementally in `_apply_diff`. Done when: replay events/s on the same
-   capture rises and the fuzzer still agrees with Rust.
 5. **Prove the snapshot bridge** (hold in `buffering` until the straddling
    event arrives), **drop-oldest in Rust**, warm standby connections: described
    under Known limitations above, still open.
